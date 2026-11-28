@@ -10,6 +10,8 @@ import { RoundOffControl, RoundOffMode, roundOffDelta } from "@/components/Round
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
+type DeliveryStatus = "in_process" | "delivered";
+
 type SORow = {
   id: number;
   invoice_number: string;
@@ -19,6 +21,7 @@ type SORow = {
   status: number;
   payment_status: number | null;
   dispatch_status: number;
+  delivery_status: DeliveryStatus;
   sales_date: string | null;
   payment_received?: boolean;
   payment_amount: number | null;
@@ -54,6 +57,7 @@ type SODetail = {
   status: number;
   payment_status: number | null;
   dispatch_status: number;
+  delivery_status: DeliveryStatus;
   payment_received: boolean;
   payment_amount: number | null;
   total_amount: number;
@@ -140,6 +144,22 @@ const STATUS_MAP: Record<number, { label: string; classes: string }> = {
   },
 };
 
+const DELIVERY_STATUS_OPTS: { value: DeliveryStatus; label: string; activeClass: string }[] = [
+  { value: "in_process", label: "In Process", activeClass: "border-blue-500/50 bg-blue-500/15 text-blue-400" },
+  { value: "delivered", label: "Delivered", activeClass: "border-green-500/50 bg-green-500/15 text-green-400" },
+];
+
+const DELIVERY_STATUS_MAP: Record<DeliveryStatus, { label: string; classes: string }> = {
+  in_process: {
+    label: "In Process",
+    classes: "bg-blue-500/15 text-blue-400 border-blue-500/30",
+  },
+  delivered: {
+    label: "Delivered",
+    classes: "bg-green-500/15 text-green-400 border-green-500/30",
+  },
+};
+
 const BLANK_LINE: DraftLine = {
   lineId: null,
   finished_good_id: "",
@@ -159,6 +179,17 @@ function StatusBadge({ status }: { status: number | null }) {
     label: "Not recorded",
     classes: "bg-slate-500/15 text-slate-400 border-slate-500/30",
   };
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${s.classes}`}
+    >
+      {s.label}
+    </span>
+  );
+}
+
+function DeliveryBadge({ status }: { status: DeliveryStatus | null | undefined }) {
+  const s = (status ? DELIVERY_STATUS_MAP[status] : undefined) ?? DELIVERY_STATUS_MAP.in_process;
   return (
     <span
       className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${s.classes}`}
@@ -284,7 +315,7 @@ export default function SalesOrdersPage() {
   const [rows, setRows] = useState<SORow[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
-  const [colFilters, setColFilters] = useState({ invoice: "", company: "", status: "" });
+  const [colFilters, setColFilters] = useState({ invoice: "", company: "", status: "", delivery: "" });
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
 
@@ -302,6 +333,12 @@ export default function SalesOrdersPage() {
   const [paymentLoading, setPaymentLoading] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [partialAmountInput, setPartialAmountInput] = useState("");
+
+  // ── Delivery state ─────────────────────────────────────────────────────────
+  const [deliveryError, setDeliveryError] = useState<string | null>(null);
+  const deliveryInFlightRef = useRef(false);
+  const deliveryQueuedRef = useRef<{ id: number; status: DeliveryStatus } | null>(null);
+  const deliveryConfirmedRef = useRef<Record<number, DeliveryStatus>>({});
 
   // ── Additional costs ──────────────────────────────────────────────────────
   const [acItems, setAcItems] = useState<AdditionalCost[]>([]);
@@ -378,9 +415,12 @@ export default function SalesOrdersPage() {
   const loadDetail = useCallback((id: number) => {
     setDetailLoading(true);
     setDetailError(null);
+    setPaymentError(null);
+    setDeliveryError(null);
     setDetail(null);
     api<SODetail>(`/api/v1/sales-orders/${id}`)
       .then((data) => {
+        deliveryConfirmedRef.current[data.id] = data.delivery_status ?? "in_process";
         setDetail(data);
         setPartialAmountInput(data.payment_status === 2 && data.payment_amount != null ? String(data.payment_amount) : "");
         setAcItems(data.additional_costs ?? []);
@@ -634,6 +674,7 @@ export default function SalesOrdersPage() {
     if (colFilters.invoice && !r.invoice_number.toLowerCase().includes(colFilters.invoice.toLowerCase())) return false;
     if (colFilters.company && !(r.company_name ?? "").toLowerCase().includes(colFilters.company.toLowerCase())) return false;
     if (colFilters.status && r.payment_status !== parseInt(colFilters.status)) return false;
+    if (colFilters.delivery && (r.delivery_status ?? "in_process") !== colFilters.delivery) return false;
     return true;
   }), [rows, colFilters]);
   const { sorted: filteredRows, sortKey: soSortKey, sortDir: soSortDir, toggleSort: toggleSOSort } =
@@ -673,6 +714,78 @@ export default function SalesOrdersPage() {
     } finally {
       setPaymentLoading(false);
     }
+  }
+
+  // ── Update delivery status ('in_process' | 'delivered') ────────────────────
+  // Optimistic: flips the detail pill and list badge immediately while the
+  // PATCH runs in the background, queuing rapid clicks so the last choice wins.
+  async function runDeliveryUpdate(soId: number, deliveryStatus: DeliveryStatus) {
+    deliveryInFlightRef.current = true;
+    let succeeded = false;
+    try {
+      const updated = await api<SODetail>(`/api/v1/sales-orders/${soId}/delivery`, {
+        method: "PATCH",
+        json: { delivery_status: deliveryStatus },
+      });
+      succeeded = true;
+      deliveryConfirmedRef.current[soId] = updated.delivery_status;
+      const queued = deliveryQueuedRef.current;
+      if (!queued || queued.id !== soId) {
+        setDetail((cur) => (cur && cur.id === updated.id ? updated : cur));
+        setRows((prev) =>
+          prev.map((r) =>
+            r.id === updated.id
+              ? { ...r, delivery_status: updated.delivery_status }
+              : r,
+          ),
+        );
+      }
+    } catch (err) {
+      const queued = deliveryQueuedRef.current;
+      if (!queued || queued.id !== soId) {
+        const rollback = deliveryConfirmedRef.current[soId] ?? "in_process";
+        setDetail((cur) =>
+          cur && cur.id === soId ? { ...cur, delivery_status: rollback } : cur,
+        );
+        setRows((prev) =>
+          prev.map((r) =>
+            r.id === soId ? { ...r, delivery_status: rollback } : r,
+          ),
+        );
+        setDeliveryError(
+          err instanceof Error ? err.message : "Failed to update delivery status.",
+        );
+      }
+    } finally {
+      deliveryInFlightRef.current = false;
+      const follow = deliveryQueuedRef.current;
+      deliveryQueuedRef.current = null;
+      if (follow && (!succeeded || follow.id !== soId || follow.status !== deliveryStatus)) {
+        void runDeliveryUpdate(follow.id, follow.status);
+      }
+    }
+  }
+
+  function handleDeliveryUpdate(deliveryStatus: DeliveryStatus) {
+    if (!detail) return;
+    const soId = detail.id;
+    if (!(soId in deliveryConfirmedRef.current)) {
+      deliveryConfirmedRef.current[soId] = detail.delivery_status ?? "in_process";
+    }
+    setDeliveryError(null);
+    setDetail((cur) =>
+      cur && cur.id === soId ? { ...cur, delivery_status: deliveryStatus } : cur,
+    );
+    setRows((prev) =>
+      prev.map((r) =>
+        r.id === soId ? { ...r, delivery_status: deliveryStatus } : r,
+      ),
+    );
+    if (deliveryInFlightRef.current) {
+      deliveryQueuedRef.current = { id: soId, status: deliveryStatus };
+      return;
+    }
+    void runDeliveryUpdate(soId, deliveryStatus);
   }
 
   // ── Save sales order (create or edit) ─────────────────────────────────────
@@ -823,7 +936,7 @@ export default function SalesOrdersPage() {
 
         {/* Column filters */}
         <div className="shrink-0 border-b border-surface-border/50 bg-[#0f1419]/60 px-4 py-1.5 space-y-1.5">
-          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto_3rem] items-center gap-2">
+          <div className={`grid items-center gap-2 ${panelOpen ? "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto_3rem]" : "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_8.5rem_6.5rem_3rem]"}`}>
             <input type="search" value={colFilters.invoice} placeholder="Invoice #…"
               onChange={e => setColFilters(p => ({ ...p, invoice: e.target.value }))}
               className="w-full rounded border border-surface-border/60 bg-[#0b0f14] px-2 py-1 text-[11px] text-white placeholder-slate-600 outline-none transition focus:border-accent/50" />
@@ -833,15 +946,25 @@ export default function SalesOrdersPage() {
             <div />
             <select value={colFilters.status}
               onChange={e => setColFilters(p => ({ ...p, status: e.target.value }))}
-              className="rounded border border-surface-border/60 bg-[#0b0f14] px-1.5 py-1 text-[11px] text-slate-300 outline-none transition focus:border-accent/50">
-              <option value="">All</option>
+              className="w-full rounded border border-surface-border/60 bg-[#0b0f14] px-1.5 py-1 text-[11px] text-slate-300 outline-none transition focus:border-accent/50">
+              <option value="">All Payment</option>
               {Object.entries(STATUS_MAP).map(([k, v]) => (
                 <option key={k} value={k}>{v.label}</option>
               ))}
             </select>
+            {!panelOpen && (
+              <select value={colFilters.delivery}
+                onChange={e => setColFilters(p => ({ ...p, delivery: e.target.value }))}
+                className="w-full rounded border border-surface-border/60 bg-[#0b0f14] px-1.5 py-1 text-[11px] text-slate-300 outline-none transition focus:border-accent/50">
+                <option value="">All Delivery</option>
+                {DELIVERY_STATUS_OPTS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            )}
             <div />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] text-slate-500">Date:</span>
             <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)}
               className="cursor-pointer rounded border border-surface-border/60 bg-[#0b0f14] px-2 py-0.5 text-[11px] text-slate-300 outline-none transition focus:border-accent/50 [color-scheme:dark]" />
@@ -852,16 +975,29 @@ export default function SalesOrdersPage() {
               <button type="button" onClick={() => { setDateFrom(""); setDateTo(""); }}
                 className="text-[10px] text-slate-500 hover:text-white">✕ Clear</button>
             )}
+            {panelOpen && (
+              <select value={colFilters.delivery}
+                onChange={e => setColFilters(p => ({ ...p, delivery: e.target.value }))}
+                className="ml-auto rounded border border-surface-border/60 bg-[#0b0f14] px-1.5 py-0.5 text-[11px] text-slate-300 outline-none transition focus:border-accent/50">
+                <option value="">All Delivery</option>
+                {DELIVERY_STATUS_OPTS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 
         {/* Column header bar */}
         <div className="shrink-0 border-b border-surface-border/50 bg-[#0f1419]/60 px-4 py-2">
-          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto_3rem] items-center gap-2 text-[10px] font-semibold uppercase tracking-wider">
+          <div className={`grid items-center gap-2 text-[10px] font-semibold uppercase tracking-wider ${panelOpen ? "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto_3rem]" : "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_8.5rem_6.5rem_3rem]"}`}>
             <SortHeader label="Invoice #" colKey="invoice_number" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} />
             <SortHeader label="Company" colKey="company_name" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} />
             <SortHeader label="Amount" colKey="total_amount" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} className="justify-end" />
-            <SortHeader label="Status" colKey="status" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} />
+            <SortHeader label={panelOpen ? "Status" : "Payment"} colKey="payment_status" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} />
+            {!panelOpen && (
+              <SortHeader label="Delivery" colKey="delivery_status" currentKey={soSortKey as string} currentDir={soSortDir} onSort={k => toggleSOSort(k as keyof SORow)} />
+            )}
             <span className="text-center">Email</span>
           </div>
         </div>
@@ -885,7 +1021,7 @@ export default function SalesOrdersPage() {
             </div>
           ) : filteredRows.length === 0 && !listError ? (
             <div className="flex h-40 items-center justify-center text-sm text-slate-600">
-              {(colFilters.invoice || colFilters.company || colFilters.status) ? "No orders match the active filters." : "No sales orders found."}
+              {(colFilters.invoice || colFilters.company || colFilters.status || colFilters.delivery) ? "No orders match the active filters." : "No sales orders found."}
             </div>
           ) : (
             <ul>
@@ -906,7 +1042,7 @@ export default function SalesOrdersPage() {
                         onClick={() => handleRowClick(row.id)}
                         className="min-w-0 flex-1 px-4 py-3 text-left"
                       >
-                        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto] items-center gap-2">
+                        <div className={`grid items-center gap-2 ${panelOpen ? "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_auto]" : "grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem_8.5rem_6.5rem]"}`}>
                           <span
                             className={`truncate text-xs font-semibold ${
                               isActive ? "text-accent" : "text-white"
@@ -926,12 +1062,22 @@ export default function SalesOrdersPage() {
                               <span className="text-[9px] text-amber-400/80 font-mono">{fmt(row.payment_amount)} recd.</span>
                             )}
                           </div>
+                          {!panelOpen && (
+                            <div className="flex items-center">
+                              <DeliveryBadge status={row.delivery_status} />
+                            </div>
+                          )}
                         </div>
-                        <div className="mt-1 text-[10px] text-slate-600">
-                          Date:{" "}
-                          <span className="text-slate-500">
-                            {fmtDate(row.sales_date)}
+                        <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-600">
+                          <span>
+                            Date:{" "}
+                            <span className="text-slate-500">
+                              {fmtDate(row.sales_date)}
+                            </span>
                           </span>
+                          {panelOpen && (
+                            <DeliveryBadge status={row.delivery_status} />
+                          )}
                         </div>
                       </button>
                       <div className="flex w-12 shrink-0 items-center justify-center">
@@ -1590,6 +1736,34 @@ export default function SalesOrdersPage() {
                         </div>
                       );
                     })()}
+                  </div>
+
+                  {deliveryError && <ErrorAlert message={deliveryError} />}
+
+                  {/* ── Delivery status selector ── */}
+                  <div className="rounded-xl border border-surface-border bg-[#0f1419] p-4">
+                    <p className="mb-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      Delivery Status
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {DELIVERY_STATUS_OPTS.map((opt) => {
+                        const active = (detail.delivery_status ?? "in_process") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => handleDeliveryUpdate(opt.value)}
+                            className={`rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+                              active
+                                ? opt.activeClass
+                                : "border-surface-border text-slate-500 hover:border-slate-500 hover:text-slate-300"
+                            }`}
+                          >
+                            {active && "✓ "}{opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* ── Customer information card ── */}
