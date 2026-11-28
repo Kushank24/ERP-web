@@ -38,6 +38,24 @@ type ListResponse = {
   page_size: number;
 };
 
+type ItemMatch = {
+  id: number;
+  name: string;
+  section_size: number;
+  units: string;
+  quantity: number;
+  total_quantity_consumed: number;
+};
+
+type ItemProduct = {
+  id: number;
+  name: string;
+  product_code: string | null;
+  category: string | null;
+  default_unit_price: number;
+  matches: ItemMatch[];
+};
+
 type DraftLine = {
   key: string;
   name: string;
@@ -815,6 +833,47 @@ export default function ProductsPage() {
       .catch(() => {});
   }, []);
 
+  const [itemQuery, setItemQuery] = useState("");
+  const [debouncedItem, setDebouncedItem] = useState("");
+  const [itemHits, setItemHits] = useState<ItemProduct[] | null>(null);
+  const [itemLoading, setItemLoading] = useState(false);
+  const [itemError, setItemError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedItem(itemQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [itemQuery]);
+
+  useEffect(() => {
+    if (!debouncedItem) {
+      setItemHits(null);
+      setItemError(null);
+      setItemLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setItemLoading(true);
+    setItemError(null);
+    api<{ products: ItemProduct[] }>(
+      `/api/v1/products/by-item?item=${encodeURIComponent(debouncedItem)}`
+    )
+      .then((data) => {
+        if (!cancelled) setItemHits(data.products);
+      })
+      .catch((e: Error) => {
+        if (!cancelled) {
+          setItemHits([]);
+          setItemError(e.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setItemLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedItem]);
+
   const [materialList, setMaterialList] = useState<{ id: number; name: string }[]>([]);
   useEffect(() => {
     api<{ items: { id: number; name: string }[] }>("/api/v1/materials?limit=10000")
@@ -942,6 +1001,89 @@ export default function ProductsPage() {
               placeholder="Search by name, code or category…"
               className="w-64 rounded-lg border border-surface-border bg-[#0f1419] py-2 pl-9 pr-3 text-sm text-white placeholder-slate-600 transition-colors focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30" />
           </div>
+        </div>
+
+        <div className="rounded-xl border border-surface-border bg-surface-card p-4">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <label htmlFor="item-lookup" className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Find products using an item
+              </label>
+              <div className="relative mt-2 max-w-md">
+                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-slate-500">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" className="h-3.5 w-3.5"><circle cx="6.5" cy="6.5" r="4"/><path d="M11 11l2.5 2.5"/></svg>
+                </span>
+                <input
+                  id="item-lookup"
+                  type="search"
+                  list="boq-item-names"
+                  value={itemQuery}
+                  onChange={(e) => setItemQuery(e.target.value)}
+                  placeholder="Item or material name…"
+                  className="w-full rounded-lg border border-surface-border bg-[#0f1419] py-2 pl-9 pr-3 text-sm text-white placeholder-slate-600 focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30"
+                />
+                <datalist id="boq-item-names">
+                  {materialList.map((m) => (
+                    <option key={m.id} value={m.name} />
+                  ))}
+                </datalist>
+              </div>
+            </div>
+            {itemQuery && (
+              <button
+                type="button"
+                onClick={() => setItemQuery("")}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                Clear lookup
+              </button>
+            )}
+          </div>
+          {debouncedItem && (
+            <div className="mt-4">
+              {itemLoading ? (
+                <p className="text-sm text-slate-500">Looking up products…</p>
+              ) : itemError ? (
+                <p className="text-sm text-red-400" role="alert">{itemError}</p>
+              ) : itemHits && itemHits.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  No products use an item matching “{debouncedItem}”.
+                </p>
+              ) : itemHits ? (
+                <div className="space-y-3">
+                  <p className="text-xs text-slate-500">
+                    {itemHits.length} product{itemHits.length === 1 ? "" : "s"} use “{debouncedItem}”
+                  </p>
+                  {itemHits.map((p) => (
+                    <div key={p.id} className="rounded-lg border border-surface-border bg-[#0f1419] px-4 py-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-white">{p.name}</span>
+                        {p.product_code && (
+                          <span className="rounded border border-accent/30 bg-accent/10 px-2 py-0.5 font-mono text-[11px] text-accent">
+                            {p.product_code}
+                          </span>
+                        )}
+                        {p.category && (
+                          <span className="text-[11px] text-slate-500">{p.category}</span>
+                        )}
+                      </div>
+                      <ul className="mt-2 space-y-1">
+                        {p.matches.map((m) => (
+                          <li key={m.id} className="text-xs text-slate-400">
+                            <span className="text-slate-200">{m.name}</span>
+                            {" · "}
+                            {m.quantity} × {m.section_size} {m.units}
+                            {" · "}
+                            consumed {m.total_quantity_consumed.toFixed(3)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
 
         {/* Content */}
