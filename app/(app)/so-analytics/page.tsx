@@ -33,6 +33,19 @@ type SoData = {
   };
   monthly: Array<{ month: string; count: number; value: number; payment: number }>;
   top_customers: Array<{ company_name: string; total_amount: number }>;
+  product_segments: ProductSegment[];
+};
+
+type ProductSegment = {
+  segment: "injection_moulding" | "frp";
+  label: string;
+  lines: number;
+  orders: number;
+  quantity: number;
+  revenue: number;
+  revenue_share: number;
+  unresolved_lines: number;
+  unresolved_revenue: number;
 };
 
 type CustomerSummary = {
@@ -184,6 +197,71 @@ function DonutLegend({ items }: { items: { name: string; value: number; fill: st
           <span className="text-slate-500">({e.value})</span>
         </div>
       ))}
+    </div>
+  );
+}
+
+// ── Product segment split ─────────────────────────────────────────────────────
+
+// Teal and indigo: the two free slots in C (red/amber/green are reserved for
+// payment status on this page) and the pair the palette check separates best
+// under colour-vision deficiency. Each segment is also labelled, so identity
+// never rests on colour alone.
+const SEGMENT_FILL: Record<ProductSegment["segment"], string> = {
+  injection_moulding: C.teal,
+  frp:                C.indigo,
+};
+
+function ProductSegmentSplit({ segments }: { segments: ProductSegment[] }) {
+  const total      = segments.reduce((s, x) => s + x.revenue, 0);
+  const unresolved = segments.reduce((s, x) => s + x.unresolved_revenue, 0);
+  const unresolvedLines = segments.reduce((s, x) => s + x.unresolved_lines, 0);
+
+  if (total <= 0) {
+    return <p className="py-8 text-center text-sm text-slate-500">No sold line items in this period</p>;
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* 100% share bar — a sliver segment still gets a visible minimum width */}
+      <div className="flex h-7 w-full gap-[2px]">
+        {segments.filter((s) => s.revenue > 0).map((s) => (
+          <div
+            key={s.segment}
+            className="h-full rounded-[3px]"
+            style={{ width: `${Math.max(s.revenue_share, 1.2)}%`, background: SEGMENT_FILL[s.segment] }}
+            title={`${s.label}: ${fmtCr(s.revenue)} (${s.revenue_share}%)`}
+          />
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {segments.map((s) => (
+          <div key={s.segment} className="rounded-lg border border-surface-border bg-white/[0.02] p-4">
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: SEGMENT_FILL[s.segment] }} />
+              <p className="text-xs font-semibold text-slate-300">{s.label}</p>
+              <span className="ml-auto text-xs text-slate-500">{s.revenue_share}% of value</span>
+            </div>
+            <p className="mt-2 text-2xl font-semibold tabular-nums text-white">{fmtCr(s.revenue)}</p>
+            <p className="mt-1.5 text-[11px] text-slate-500">
+              {s.quantity.toLocaleString("en-IN", { maximumFractionDigits: 0 })} units sold
+              {" · "}{s.lines.toLocaleString()} line{s.lines === 1 ? "" : "s"}
+              {" · "}{s.orders.toLocaleString()} order{s.orders === 1 ? "" : "s"}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      <p className="text-[11px] leading-relaxed text-slate-500">
+        Line-item value, so it excludes GST, freight and round-off and reads lower than Total Revenue above.
+        Segment comes from the product&apos;s category — only injection moulding has its own category, so every other
+        category sold counts as FRP.
+        {unresolvedLines > 0 && (
+          <> {unresolvedLines} line{unresolvedLines === 1 ? "" : "s"} ({fmtCr(unresolved)}) name a product that is no
+            longer in the catalogue and are counted as FRP.</>
+        )}
+      </p>
     </div>
   );
 }
@@ -727,6 +805,15 @@ export default function SoAnalyticsPage() {
             accent={data.totals.overdue > 0 ? "border-red-800/40" : undefined}
           />
         </div>
+      ) : null}
+
+      {/* ── Injection Moulding vs FRP ── */}
+      {loading ? (
+        <Sk className="h-[240px] w-full" />
+      ) : data?.product_segments?.length ? (
+        <Card title="Product Mix — Injection Moulding vs FRP">
+          <ProductSegmentSplit segments={data.product_segments} />
+        </Card>
       ) : null}
 
       {/* ── Customer Intelligence ── */}
