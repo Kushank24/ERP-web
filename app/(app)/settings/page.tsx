@@ -28,6 +28,7 @@ const MODULE_PERMISSIONS: Record<string, Role[]> = {
   work_orders:     ["admin", "manager", "operator"],
   finished_goods:  ["admin", "manager", "operator"],
   email_campaigns: ["admin"],
+  linkedin_marketing: ["admin"],
   settings:        ["admin"],
 };
 
