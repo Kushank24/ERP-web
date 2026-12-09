@@ -89,6 +89,13 @@ function NavIcon({ name, className = "h-4 w-4" }: { name: string; className?: st
         <path d="M8 9h4M8 12h2" />
       </>
     ),
+    attendance: (
+      <>
+        <path d="M3 5h14a1 1 0 011 1v11a1 1 0 01-1 1H3a1 1 0 01-1-1V6a1 1 0 011-1z" />
+        <path d="M6 3v4M14 3v4M2 9h16" />
+        <path d="M7 13l2 2 4-4" />
+      </>
+    ),
     logout: (
       <>
         <path d="M8 3H5a1 1 0 00-1 1v12a1 1 0 001 1h3" />
@@ -122,7 +129,8 @@ const NAV_GROUPS: { label: string; keys: string[] }[] = [
   { label: "Procurement", keys: ["purchase_orders", "po_analytics"] },
   { label: "Production", keys: ["work_orders", "products_boq", "inventory", "finished_goods", "production_analytics"] },
   { label: "Sales", keys: ["sales_orders", "pricing", "so_analytics"] },
-  { label: "Marketing", keys: ["email_campaigns"] },
+  { label: "Marketing", keys: ["email_campaigns", "linkedin_marketing"] },
+  { label: "People", keys: ["attendance"] },
   { label: "System", keys: ["settings"] },
 ];
 
@@ -137,6 +145,7 @@ const PAGE_META: Record<string, string> = {
   pricing: "Product pricing configuration",
   work_orders: "Production work orders",
   finished_goods: "Completed product inventory",
+  attendance: "Daily attendance for staff and contract labour",
   settings: "User access and system configuration",
 };
 
