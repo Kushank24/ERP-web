@@ -17,6 +17,9 @@ type Employee = {
 
 type Day = { day: number; date: string; weekday: string; is_sunday: boolean };
 
+// One employee's target (or, if undefined, cleared) mark for a bulk write.
+type BulkEntry = { employeeId: number; status: Status | undefined };
+
 type Grid = {
   month: string;
   days: Day[];
@@ -91,6 +94,17 @@ export default function AttendancePage() {
   const [notice, setNotice]   = useState<string | null>(null);
   const [saving, setSaving]   = useState(0);
   const [adding, setAdding]   = useState(false);
+  const [analyticsOpen, setAnalyticsOpen] = useState(false);
+
+  // "Bulk action for a day" panel — any date within the month in view, any
+  // status, applied to (or cleared for) everyone at once.
+  const [bulkDate, setBulkDate] = useState(todayIso());
+  const [bulkStatus, setBulkStatus] = useState<Status>("P");
+
+  // The exact previous state of whatever the last bulk action touched, so
+  // Undo can restore precisely that — not a blanket assumption that
+  // everything was blank beforehand.
+  const [undoAction, setUndoAction] = useState<{ day: Day; entries: BulkEntry[]; description: string } | null>(null);
 
   const load = useCallback((m: string) => {
     setLoading(true);
@@ -100,7 +114,17 @@ export default function AttendancePage() {
       .catch((e) => { setError(e.message); setLoading(false); });
   }, []);
 
-  useEffect(() => { load(month); }, [month, load]);
+  useEffect(() => { load(month); setUndoAction(null); }, [month, load]);
+
+  // Keep the bulk-action date inside the month currently in view — switching
+  // months via the picker above would otherwise leave it pointing at a date
+  // the grid doesn't have loaded.
+  useEffect(() => {
+    if (!grid) return;
+    if (grid.days.some((d) => d.date === bulkDate)) return;
+    setBulkDate(grid.days.find((d) => d.date === todayIso())?.date ?? grid.days[0].date);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [grid]);
 
   // Marks are written optimistically: the database sits ~430ms away and a
   // month sheet is filled in many clicks, so waiting per cell would be unusable.
@@ -170,15 +194,112 @@ export default function AttendancePage() {
     bulkMark(marks, "Sundays filled");
   }, [grid, allEmployees, bulkMark]);
 
+  // Sets (or clears, for an undefined status) each listed employee's mark
+  // for `day`, in local state only — used to make bulk actions feel instant
+  // while the write happens in the background.
+  const applyLocalEntries = useCallback((day: Day, entries: BulkEntry[]) => {
+    const target = new Map(entries.map((en) => [en.employeeId, en.status]));
+    setGrid((before) => before && ({
+      ...before,
+      groups: before.groups.map((g) => ({
+        ...g,
+        employees: g.employees.map((e) => {
+          if (!target.has(e.id)) return e;
+          const marks = { ...e.marks };
+          const status = target.get(e.id);
+          if (status) marks[String(day.day)] = status;
+          else delete marks[String(day.day)];
+          return { ...e, marks };
+        }),
+      })),
+    }));
+  }, []);
+
+  // Shared engine for every "touch a whole day at once" action — mark the
+  // rest present, set everyone to one status, or clear the day. Applies the
+  // target entries immediately, writes them in the background, and remembers
+  // each affected employee's *previous* mark (not just "blank") so Undo can
+  // restore exactly what was there before, whatever it was — including
+  // redoing it again by hitting Undo a second time.
+  const performBulk = useCallback(async (day: Day, targets: BulkEntry[], description: string) => {
+    if (targets.length === 0) {
+      setNotice(`Nothing to do — ${description}.`);
+      return;
+    }
+    const byId = new Map(allEmployees.map((e) => [e.id, e]));
+    const previous: BulkEntry[] = targets.map((t) => ({
+      employeeId: t.employeeId,
+      status: byId.get(t.employeeId)?.marks[String(day.day)],
+    }));
+
+    applyLocalEntries(day, targets);
+    setUndoAction(null);
+    setSaving((n) => n + 1);
+    setError(null);
+    try {
+      await api("/api/v1/attendance/mark/bulk", {
+        method: "PUT",
+        json: {
+          marks: targets.map((t) => ({ employee_id: t.employeeId, attendance_date: day.date, status: t.status ?? null })),
+        },
+      });
+      setNotice(`${description}: ${targets.length} mark${targets.length === 1 ? "" : "s"} updated.`);
+      setUndoAction({ day, entries: previous, description: `Undo — ${description}` });
+    } catch (e) {
+      applyLocalEntries(day, previous);
+      setError(`Could not save: ${(e as Error).message}`);
+    } finally {
+      setSaving((n) => n - 1);
+    }
+  }, [allEmployees, applyLocalEntries]);
+
+  // Marks everyone not yet marked for `day` as Present — leaves existing
+  // marks untouched.
   const markRestPresent = useCallback((day: Day) => {
-    const marks = allEmployees
+    const targets = allEmployees
       .filter((e) => !e.marks[String(day.day)])
-      .map((e) => ({ employee_id: e.id, attendance_date: day.date, status: "P" as Status }));
-    bulkMark(marks, `Day ${day.day} — remaining marked present`);
-  }, [allEmployees, bulkMark]);
+      .map((e) => ({ employeeId: e.id, status: "P" as Status }));
+    performBulk(day, targets, `Day ${day.day} — remaining marked present`);
+  }, [allEmployees, performBulk]);
+
+  // Overwrites every employee's mark for `day` with one status, replacing
+  // whatever was there — used by the "set everyone to…" bulk-day action.
+  const setAllForDay = useCallback((day: Day, status: Status) => {
+    const targets = allEmployees.map((e) => ({ employeeId: e.id, status }));
+    performBulk(day, targets, `Day ${day.day} — everyone set to ${STATUS_LABEL[status]}`);
+  }, [allEmployees, performBulk]);
+
+  // Clears every mark on `day`, regardless of who set it or to what.
+  const clearDay = useCallback((day: Day) => {
+    const targets = allEmployees
+      .filter((e) => e.marks[String(day.day)])
+      .map((e) => ({ employeeId: e.id, status: undefined }));
+    performBulk(day, targets, `Day ${day.day} — cleared`);
+  }, [allEmployees, performBulk]);
+
+  // Restores the previous bulk action's snapshot. Running it again "redoes"
+  // the change, since it captures the pre-undo state as a new undo target.
+  const undoLastBulk = useCallback(() => {
+    if (!undoAction) return;
+    performBulk(undoAction.day, undoAction.entries, undoAction.description);
+  }, [undoAction, performBulk]);
 
   const today = todayIso();
   const todayInView = grid?.days.find((d) => d.date === today);
+  const bulkDay = grid?.days.find((d) => d.date === bulkDate);
+
+  const confirmAndSetAll = () => {
+    if (!bulkDay) return;
+    const n = allEmployees.length;
+    if (!confirm(`Set all ${n} employee${n === 1 ? "" : "s"} to "${STATUS_LABEL[bulkStatus]}" on ${bulkDay.weekday} ${bulkDate}? This overwrites any existing marks for that day.`)) return;
+    setAllForDay(bulkDay, bulkStatus);
+  };
+
+  const confirmAndClearDay = () => {
+    if (!bulkDay) return;
+    if (!confirm(`Clear every mark on ${bulkDay.weekday} ${bulkDate}? This cannot be undone except with the Undo button.`)) return;
+    clearDay(bulkDay);
+  };
 
   return (
     <div className="space-y-5">
@@ -216,11 +337,25 @@ export default function AttendancePage() {
               Mark rest present today
             </button>
           )}
+          {undoAction && (
+            <button
+              type="button" onClick={undoLastBulk} title={undoAction.description}
+              className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-400 transition-colors hover:border-amber-400"
+            >
+              Undo ({undoAction.entries.length})
+            </button>
+          )}
           <button
             type="button" onClick={fillSundays}
             className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-accent hover:text-accent"
           >
             Fill Sundays
+          </button>
+          <button
+            type="button" onClick={() => setAnalyticsOpen(true)}
+            className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-accent hover:text-accent"
+          >
+            Analytics
           </button>
           <button
             type="button" onClick={() => setAdding(true)}
@@ -230,6 +365,38 @@ export default function AttendancePage() {
           </button>
         </div>
       </div>
+
+      {/* ── Bulk action for a specific day ── */}
+      {grid && grid.days.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-surface-border bg-[#0f1419] px-4 py-3">
+          <span className="text-[11px] font-medium text-slate-500">Bulk-set a day:</span>
+          <input
+            type="date" value={bulkDate} onChange={(e) => e.target.value && setBulkDate(e.target.value)}
+            min={grid.days[0].date} max={grid.days[grid.days.length - 1].date}
+            className="rounded-lg border border-surface-border bg-[#0b0f14] px-2.5 py-1.5 text-xs text-white focus:border-accent focus:outline-none"
+          />
+          <select
+            value={bulkStatus} onChange={(e) => setBulkStatus(e.target.value as Status)}
+            className="rounded-lg border border-surface-border bg-[#0b0f14] px-2.5 py-1.5 text-xs text-white focus:border-accent focus:outline-none"
+          >
+            {(Object.keys(STATUS_LABEL) as Status[]).map((s) => (
+              <option key={s} value={s}>{STATUS_LABEL[s]}</option>
+            ))}
+          </select>
+          <button
+            type="button" onClick={confirmAndSetAll} disabled={!bulkDay}
+            className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-green-500/50 hover:text-green-400 disabled:opacity-40"
+          >
+            Set everyone
+          </button>
+          <button
+            type="button" onClick={confirmAndClearDay} disabled={!bulkDay}
+            className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-red-500/50 hover:text-red-400 disabled:opacity-40"
+          >
+            Clear day
+          </button>
+        </div>
+      )}
 
       {/* ── Status key ── */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
@@ -261,6 +428,13 @@ export default function AttendancePage() {
           groups={grid?.groups.map((g) => g.group) ?? []}
           onClose={() => setAdding(false)}
           onAdded={() => { setAdding(false); load(month); }}
+        />
+      )}
+
+      {analyticsOpen && (
+        <EmployeeAnalytics
+          employees={allEmployees.map((e) => ({ id: e.id, name: e.name, employee_group: e.employee_group }))}
+          onClose={() => setAnalyticsOpen(false)}
         />
       )}
 
@@ -449,5 +623,169 @@ function AddEmployee({
         </button>
       </div>
     </form>
+  );
+}
+
+// ── Employee analytics ────────────────────────────────────────────────────────
+
+type Analytics = {
+  employee: { id: number; name: string; employee_group: string; active: boolean };
+  from_date: string;
+  to_date: string;
+  total_days: number;
+  working_days: number;
+  present_days: number;
+  absent_days: number;
+  sick_leave_days: number;
+  leave_with_pay_days: number;
+  sunday_days: number;
+  holiday_days: number;
+  unmarked_days: number;
+  not_came_days: number;
+  attendance_pct: number;
+};
+
+type RangePreset = "this_month" | "last_3_months" | "this_year" | "all_time" | "custom";
+
+function presetRange(preset: RangePreset): { from: string; to: string } {
+  const today = new Date();
+  const to = todayIso();
+  switch (preset) {
+    case "this_month":
+      return { from: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`, to };
+    case "last_3_months": {
+      const d = new Date(today.getFullYear(), today.getMonth() - 3, today.getDate());
+      return { from: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`, to };
+    }
+    case "all_time":
+      return { from: "2000-01-01", to };
+    case "this_year":
+    default:
+      return { from: `${today.getFullYear()}-01-01`, to };
+  }
+}
+
+function EmployeeAnalytics({
+  employees, onClose,
+}: {
+  employees: Array<{ id: number; name: string; employee_group: string }>;
+  onClose: () => void;
+}) {
+  const [employeeId, setEmployeeId] = useState<number | null>(employees[0]?.id ?? null);
+  const [preset, setPreset] = useState<RangePreset>("this_year");
+  const [range, setRange]   = useState(() => presetRange("this_year"));
+  const [data, setData]     = useState<Analytics | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr]       = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!employeeId) return;
+    setLoading(true);
+    setErr(null);
+    api<Analytics>(`/api/v1/attendance/analytics/${employeeId}?from_date=${range.from}&to_date=${range.to}`)
+      .then((d) => { setData(d); setLoading(false); })
+      .catch((e) => { setErr(e.message); setLoading(false); });
+  }, [employeeId, range]);
+
+  const applyPreset = (p: RangePreset) => {
+    setPreset(p);
+    if (p !== "custom") setRange(presetRange(p));
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-lg rounded-xl border border-surface-border bg-[#0f1419] p-5"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-white">Employee attendance analytics</h2>
+          <button type="button" onClick={onClose} className="text-slate-500 hover:text-white" aria-label="Close">✕</button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-400">Employee</label>
+            <select
+              value={employeeId ?? ""} onChange={(e) => setEmployeeId(Number(e.target.value))}
+              className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white focus:border-accent focus:outline-none"
+            >
+              {employees.map((e) => (
+                <option key={e.id} value={e.id}>{e.name} — {e.employee_group}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-400">Range</label>
+            <select
+              value={preset} onChange={(e) => applyPreset(e.target.value as RangePreset)}
+              className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white focus:border-accent focus:outline-none"
+            >
+              <option value="this_month">This month</option>
+              <option value="last_3_months">Last 3 months</option>
+              <option value="this_year">This year</option>
+              <option value="all_time">All time</option>
+              <option value="custom">Custom</option>
+            </select>
+          </div>
+        </div>
+
+        {preset === "custom" && (
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-400">From</label>
+              <input type="date" value={range.from} onChange={(e) => setRange((r) => ({ ...r, from: e.target.value }))}
+                className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white focus:border-accent focus:outline-none" />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-400">To</label>
+              <input type="date" value={range.to} onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))}
+                className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white focus:border-accent focus:outline-none" />
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4">
+          {!employeeId ? (
+            <p className="py-8 text-center text-sm text-slate-600">No employees on the roster yet.</p>
+          ) : loading ? (
+            <div className="h-40 animate-pulse rounded-lg bg-white/[0.04]" />
+          ) : err ? (
+            <p className="text-sm text-red-400" role="alert">⚠ {err}</p>
+          ) : data ? (
+            <div className="space-y-4">
+              <div className="rounded-lg border border-surface-border bg-white/[0.02] p-4 text-center">
+                <p className="text-3xl font-bold text-white">{data.attendance_pct}%</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Came {data.present_days} of {data.working_days} working day{data.working_days === 1 ? "" : "s"}
+                  {" "}({data.from_date} → {data.to_date})
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                <Stat label="Present" value={data.present_days} cls="text-green-400" />
+                <Stat label="Did not come" value={data.not_came_days} cls="text-red-400" />
+                <Stat label="Absent" value={data.absent_days} cls="text-red-400" />
+                <Stat label="Sick leave" value={data.sick_leave_days} cls="text-fuchsia-400" />
+                <Stat label="Leave w/ pay" value={data.leave_with_pay_days} cls="text-teal-400" />
+                <Stat label="Unmarked" value={data.unmarked_days} cls="text-slate-400" />
+                <Stat label="Sundays" value={data.sunday_days} cls="text-slate-500" />
+                <Stat label="Holidays" value={data.holiday_days} cls="text-amber-400" />
+                <Stat label="Total days" value={data.total_days} cls="text-slate-500" />
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value, cls }: { label: string; value: number; cls: string }) {
+  return (
+    <div className="rounded-lg border border-surface-border/60 px-3 py-2">
+      <p className={`text-lg font-semibold tabular-nums ${cls}`}>{value}</p>
+      <p className="text-[10px] text-slate-500">{label}</p>
+    </div>
   );
 }
