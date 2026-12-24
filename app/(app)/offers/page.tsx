@@ -34,6 +34,10 @@ interface OfferDetail extends OfferRow {
   company_gstin: string | null; company_address: string | null; contact_person: string | null;
   company_phone: string | null; company_email: string | null; kind_attn: string | null;
   follow_up_comments: string | null; follow_up_completed: boolean;
+  pi_number?: string | null; pi_date?: string | null;
+  pi_po_number?: string | null; pi_po_date?: string | null;
+  pi_dispatch_date?: string | null; pi_payment_terms?: string | null;
+  pi_generated_at?: string | null;
   items: OfferItem[];
 }
 
@@ -247,6 +251,17 @@ export default function OffersPage() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [pdfMenuOpen, setPdfMenuOpen] = useState(false);
+  const [piModalOpen, setPiModalOpen] = useState(false);
+  const [piGenerating, setPiGenerating] = useState(false);
+  const [piError, setPiError] = useState<string | null>(null);
+  const [piForm, setPiForm] = useState({
+    pi_number: "",
+    pi_date: new Date().toISOString().slice(0, 10),
+    po_number: "",
+    po_date: "",
+    dispatch_date: "",
+    payment_terms: "100% Payment against Performa Invoice",
+  });
   const [productSpecs, setProductSpecs] = useState<Record<number, SpecSlot[]>>({});
   const specsLoadedRef = useRef<Set<number>>(new Set());
   const [priceHistory, setPriceHistory] = useState<Record<string, PriceHistory[]>>({});
@@ -559,6 +574,69 @@ export default function OffersPage() {
     } catch (e: unknown) {
       alert(e instanceof Error ? e.message : "Download failed");
     } finally { setDownloading(false); }
+  }
+
+  function openPiModal() {
+    if (!detail) return;
+    const today = new Date().toISOString().slice(0, 10);
+    setPiError(null);
+    setPiForm({
+      pi_number: detail.pi_number || "",
+      pi_date: detail.pi_date ? detail.pi_date.slice(0, 10) : today,
+      po_number: detail.pi_po_number || "",
+      po_date: detail.pi_po_date ? detail.pi_po_date.slice(0, 10) : "",
+      dispatch_date: detail.pi_dispatch_date ? detail.pi_dispatch_date.slice(0, 10) : "",
+      payment_terms: detail.pi_payment_terms ?? "100% Payment against Performa Invoice",
+    });
+    setPiModalOpen(true);
+    if (!detail.pi_number) {
+      api<{ pi_number: string }>(`/api/v1/offers/proforma-invoice/next-number?pi_date=${today}`)
+        .then(res => {
+          setPiForm(f => (f.pi_number ? f : { ...f, pi_number: res.pi_number }));
+        })
+        .catch(() => {});
+    }
+  }
+
+  async function handleGeneratePi(e: React.FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    if (!piForm.pi_number.trim()) {
+      setPiError("Performa Invoice number is required");
+      return;
+    }
+    setPiGenerating(true);
+    setPiError(null);
+    try {
+      const { blob, filename } = await apiBlob(
+        `/api/v1/offers/${detail.id}/proforma-invoice`,
+        {
+          method: "POST",
+          json: {
+            pi_number: piForm.pi_number.trim(),
+            pi_date: piForm.pi_date || new Date().toISOString().slice(0, 10),
+            po_number: piForm.po_number.trim() || null,
+            po_date: piForm.po_date || null,
+            dispatch_date: piForm.dispatch_date || null,
+            payment_terms: piForm.payment_terms.trim() || null,
+          },
+        },
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || `PI-${piForm.pi_number.trim().replace(/[^A-Za-z0-9_.-]+/g, "-")}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setPiModalOpen(false);
+      loadDetail(detail.id);
+    } catch (err: unknown) {
+      setPiError(err instanceof Error ? err.message : "Failed to generate Performa Invoice");
+    } finally {
+      setPiGenerating(false);
+    }
   }
 
   async function handleItemAccepted(itemId: number, currentVal: boolean) {
@@ -1057,6 +1135,7 @@ export default function OffersPage() {
                         <h3 className="text-xl font-bold text-white">{detail.offer_number}</h3>
                         <p className="mt-0.5 text-xs text-slate-500">
                           {fmtDate(detail.offer_date)}{detail.valid_until ? " · valid until " + fmtDate(detail.valid_until) : ""}
+                          {detail.pi_number ? ` · PI: ${detail.pi_number}` : ""}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1065,6 +1144,12 @@ export default function OffersPage() {
                           <button type="button" onClick={startEdit}
                             className="rounded-lg border border-surface-border px-3 py-1.5 text-xs font-semibold text-slate-300 hover:border-slate-400 hover:text-white">
                             Edit
+                          </button>
+                        )}
+                        {(detail.status === "accepted" || detail.status === "partial") && (
+                          <button type="button" onClick={openPiModal}
+                            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-400 hover:bg-emerald-500/20">
+                            {detail.pi_number ? "↓ Performa Invoice" : "Generate Performa Invoice"}
                           </button>
                         )}
                         <div className="relative">
@@ -1248,6 +1333,142 @@ export default function OffersPage() {
                 ) : null}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {piModalOpen && detail && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => !piGenerating && setPiModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-surface-border bg-[#0d1117] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-surface-border px-6 py-4">
+              <div>
+                <p className="text-sm font-semibold text-white">
+                  Generate Performa Invoice
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {detail.offer_number}{detail.company_name ? ` · ${detail.company_name}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !piGenerating && setPiModalOpen(false)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-white/[0.06] hover:text-white"
+              >
+                ×
+              </button>
+            </div>
+
+            <form onSubmit={handleGeneratePi} className="space-y-4 p-6">
+              {piError && <ErrorAlert message={piError} />}
+
+              {detail.status === "partial" && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                  Only items marked as accepted ({(detail.items ?? []).filter(it => it.accepted !== false).length} of {(detail.items ?? []).length}) will be included in this Performa Invoice.
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    PI Number <span className="text-red-400">*</span>
+                  </label>
+                  <input
+                    required
+                    value={piForm.pi_number}
+                    onChange={(e) => setPiForm(f => ({ ...f, pi_number: e.target.value }))}
+                    placeholder="ES/2026-27/PI/0001"
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white placeholder-slate-600 outline-none focus:border-accent"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    PI Date <span className="text-red-400">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={piForm.pi_date}
+                    onChange={(e) => setPiForm(f => ({ ...f, pi_date: e.target.value }))}
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white outline-none focus:border-accent [color-scheme:dark]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Customer PO Number <span className="text-slate-600">(optional)</span>
+                  </label>
+                  <input
+                    value={piForm.po_number}
+                    onChange={(e) => setPiForm(f => ({ ...f, po_number: e.target.value }))}
+                    placeholder="e.g. SBS/PO/26270512"
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white placeholder-slate-600 outline-none focus:border-accent"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Customer PO Date <span className="text-slate-600">(optional)</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={piForm.po_date}
+                    onChange={(e) => setPiForm(f => ({ ...f, po_date: e.target.value }))}
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white outline-none focus:border-accent [color-scheme:dark]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Dispatch Date (Jodhpur) <span className="text-slate-600">(optional)</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={piForm.dispatch_date}
+                    onChange={(e) => setPiForm(f => ({ ...f, dispatch_date: e.target.value }))}
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white outline-none focus:border-accent [color-scheme:dark]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Payment Note <span className="text-slate-600">(optional)</span>
+                  </label>
+                  <input
+                    value={piForm.payment_terms}
+                    onChange={(e) => setPiForm(f => ({ ...f, payment_terms: e.target.value }))}
+                    placeholder="100% Payment against Performa Invoice"
+                    className="w-full rounded-lg border border-surface-border bg-[#0b0f14] px-3 py-2 text-sm text-white placeholder-slate-600 outline-none focus:border-accent"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={piGenerating}
+                  onClick={() => setPiModalOpen(false)}
+                  className="rounded-lg border border-surface-border px-4 py-2 text-sm text-slate-400 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={piGenerating || !piForm.pi_number.trim()}
+                  className="flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {piGenerating ? (
+                    <>
+                      <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/25 border-t-white" />
+                      Generating…
+                    </>
+                  ) : (
+                    "Generate & Download PDF"
+                  )}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
