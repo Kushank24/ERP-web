@@ -126,7 +126,7 @@ export async function apiFormData<T>(
  */
 export async function apiBlob(
   path: string,
-  opts: RequestInit = {},
+  opts: RequestInit & { json?: unknown } = {},
 ): Promise<{ blob: Blob; filename: string }> {
   const headers: Record<string, string> = {
     ...(opts.headers as Record<string, string>),
@@ -134,7 +134,13 @@ export async function apiBlob(
   const token = _accessToken ?? await getSupabaseAccessToken();
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(`${API}${path}`, { ...opts, headers });
+  let body = opts.body;
+  if (opts.json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.json);
+  }
+
+  const res = await fetch(`${API}${path}`, { ...opts, headers, body });
 
   if (!res.ok) {
     let detail = res.statusText;
