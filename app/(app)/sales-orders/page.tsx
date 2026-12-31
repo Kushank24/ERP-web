@@ -403,9 +403,12 @@ export default function SalesOrdersPage() {
     if (dateFrom) p.set("date_from", dateFrom);
     if (dateTo) p.set("date_to", dateTo);
     const qs = p.toString() ? `?${p}` : "";
-    api<SORow[]>(`/api/v1/sales-orders${qs}`)
-      .then((data) => {
-        setRows(data);
+    // The endpoint returns {data, total} like the work-order list. No limit is
+    // sent, so this is still the whole list: the column filters and the sort
+    // below run in the browser and must see every order, not just one page.
+    api<{ data: SORow[]; total: number }>(`/api/v1/sales-orders${qs}`)
+      .then((res) => {
+        setRows(res.data ?? []);
         setListLoading(false);
       })
       .catch((e: Error) => {
