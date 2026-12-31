@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "@/lib/api";
+import { api, apiBlob } from "@/lib/api";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -95,6 +95,7 @@ export default function AttendancePage() {
   const [saving, setSaving]   = useState(0);
   const [adding, setAdding]   = useState(false);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
+  const [pdfLoading, setPdfLoading] = useState(false);
 
   // "Bulk action for a day" panel — any date within the month in view, any
   // status, applied to (or cleared for) everyone at once.
@@ -301,6 +302,27 @@ export default function AttendancePage() {
     clearDay(bulkDay);
   };
 
+  /** Download the month in view as a printable sheet. */
+  async function downloadPdf() {
+    setPdfLoading(true);
+    setError(null);
+    try {
+      const { blob, filename } = await apiBlob(`/api/v1/attendance/pdf?month=${month}`);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || `Attendance-${month}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(`Could not download the PDF: ${(e as Error).message}`);
+    } finally {
+      setPdfLoading(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
 
@@ -350,6 +372,14 @@ export default function AttendancePage() {
             className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-accent hover:text-accent"
           >
             Fill Sundays
+          </button>
+          <button
+            type="button" onClick={downloadPdf}
+            disabled={pdfLoading || loading || !grid}
+            title={`Download ${monthLabel(month)} as a PDF`}
+            className="rounded-lg border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {pdfLoading ? "Preparing…" : "Download PDF"}
           </button>
           <button
             type="button" onClick={() => setAnalyticsOpen(true)}
