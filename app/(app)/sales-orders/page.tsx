@@ -306,6 +306,14 @@ function DetailField({
   );
 }
 
+/**
+ * Rows rendered at once. The whole list is still fetched and filtered, so the
+ * column filters and sort keep covering every order; this only caps how much
+ * of the result reaches the DOM. Each row is ~17 elements, so rendering a full
+ * list of a thousand orders meant mounting ~17,000 of them on every load.
+ */
+const PAGE_SIZE = 50;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main page component
 // ─────────────────────────────────────────────────────────────────────────────
@@ -318,6 +326,7 @@ export default function SalesOrdersPage() {
   const [colFilters, setColFilters] = useState({ invoice: "", company: "", status: "", delivery: "" });
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
 
   // ── Detail state ───────────────────────────────────────────────────────────
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -680,6 +689,28 @@ export default function SalesOrdersPage() {
   const { sorted: filteredRows, sortKey: soSortKey, sortDir: soSortDir, toggleSort: toggleSOSort } =
     useSortedData<SORow>(preFiltered, "sales_date", "desc");
 
+  // ── Paging (display only — filtering and sorting above still see every row) ─
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const pageRows = useMemo(
+    () => filteredRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [filteredRows, page],
+  );
+  const firstShown = filteredRows.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const lastShown = Math.min(page * PAGE_SIZE, filteredRows.length);
+
+  // Narrowing a filter, re-sorting or changing the date range rebuilds the
+  // result set, so go back to the first page rather than leaving the user on a
+  // page that is now past the end.
+  useEffect(() => {
+    setPage(1);
+  }, [colFilters, soSortKey, soSortDir, dateFrom, dateTo]);
+
+  // Deleting the last row of the last page shrinks the list under the current
+  // page; follow it back instead of rendering an empty one.
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
   /** Keep the list row's total in step with the detail pane. */
   const applyRowTotal = useCallback((id: number, total: number) => {
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, total_amount: total } : r)));
@@ -899,7 +930,11 @@ export default function SalesOrdersPage() {
             <p className="text-[11px] text-slate-500">
               {listLoading
                 ? "Loading…"
-                : `${filteredRows.length}${filteredRows.length !== rows.length ? ` of ${rows.length}` : ""} order${filteredRows.length !== 1 ? "s" : ""}`}
+                : filteredRows.length === 0
+                  ? "0 orders"
+                  : `${firstShown}–${lastShown} of ${filteredRows.length}${
+                      filteredRows.length !== rows.length ? ` (filtered from ${rows.length})` : ""
+                    } order${filteredRows.length !== 1 ? "s" : ""}`}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1025,7 +1060,7 @@ export default function SalesOrdersPage() {
             </div>
           ) : (
             <ul>
-              {filteredRows.map((row) => {
+              {pageRows.map((row) => {
                 const isActive = row.id === selectedId;
                 const wasEmailed = row.email_last_sent_at != null || emailSentRowIds.has(row.id);
                 return (
@@ -1112,6 +1147,34 @@ export default function SalesOrdersPage() {
             </ul>
           )}
         </div>
+
+        {/* Pager — outside the scroll area so it stays put while the list scrolls */}
+        {!listLoading && totalPages > 1 && (
+          <nav
+            aria-label="Sales order pages"
+            className="flex shrink-0 items-center justify-between gap-2 border-t border-surface-border px-4 py-2"
+          >
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={page === 1}
+              className="rounded-lg border border-surface-border px-3 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              ← Prev
+            </button>
+            <span className="text-[11px] text-slate-500" aria-live="polite">
+              Page {page} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={page === totalPages}
+              className="rounded-lg border border-surface-border px-3 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/[0.04] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Next →
+            </button>
+          </nav>
+        )}
       </div>
 
       {/* ════════════════════════════════════════════════════════════════════
